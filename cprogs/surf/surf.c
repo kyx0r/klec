@@ -144,7 +144,7 @@ typedef struct Client {
 	WebKitWebInspector *inspector;
 	WebKitFindController *finder;
 	WebKitHitTestResult *mousepos;
-	GTlsCertificate *cert, *failedcert;
+	GTlsCertificate *cert, *failedcert; /* owned by the client */
 	GTlsCertificateFlags tlserr;
 	Window xid;
 	guint64 pageid;
@@ -1116,6 +1116,8 @@ destroyclient(Client *c)
 		p->next = c->next;
 	else
 		clients = c->next;
+	g_clear_object(&c->cert);
+	g_clear_object(&c->failedcert);
 	g_free(c->title);
 	g_free(c->overtitle);
 	g_free(c->targeturi);
@@ -1544,6 +1546,7 @@ void
 loadchanged(WebKitWebView *v, WebKitLoadEvent e, Client *c)
 {
 	const char *uri = geturi(c);
+	GTlsCertificate *tls = NULL;
 
 	switch (e) {
 	case WEBKIT_LOAD_STARTED:
@@ -1565,8 +1568,13 @@ loadchanged(WebKitWebView *v, WebKitLoadEvent e, Client *c)
 		setatom(c, AtomUri, uri);
 		setstring(&c->title, uri);
 		seturiparameters(c, uri, loadcommitted);
-		c->https = webkit_web_view_get_tls_info(c->view, &c->cert,
+		/* WebKit owns the certificate returned by
+		 * webkit_web_view_get_tls_info(), so take our
+		 * own reference to keep it around. */
+		c->https = webkit_web_view_get_tls_info(c->view, &tls,
 		                                        &c->tlserr);
+		g_clear_object(&c->cert);
+		c->cert = tls ? g_object_ref(tls) : NULL;
 		break;
 	case WEBKIT_LOAD_FINISHED:
 		seturiparameters(c, uri, loadfinished);
