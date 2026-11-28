@@ -3,7 +3,6 @@
  * To understand surf, start reading main().
  */
 #include <sys/file.h>
-#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <libgen.h>
@@ -66,7 +65,6 @@
 					(&argv[0][1]) :\
 					(argc--, argv++, argv[0])))
 
-#define MSGBUFSZ 8
 void die(const char *errstr, ...)
 {
 	va_list ap;
@@ -216,20 +214,17 @@ static void updatewinid(Client *c);
 static void handleplumb(Client *c, const char *uri);
 static void newwindow(Client *c, const Arg *a, int noembed);
 static void spawn(Client *c, const Arg *a);
-static void msgext(Client *c, char type, const Arg *a);
 static void destroyclient(Client *c);
 static void cleanup(void);
 
 /* GTK/WebKit */
 static WebKitWebView *newview(Client *c, WebKitWebView *rv);
-static void initwebextensions(WebKitWebContext *wc, Client *c);
 static GtkWidget *createview(WebKitWebView *v, WebKitNavigationAction *a,
 			     Client *c);
 static gboolean buttonreleased(GtkWidget *w, GdkEvent *e, Client *c);
 static GdkFilterReturn processx(GdkXEvent *xevent, GdkEvent *event,
 				gpointer d);
 static gboolean winevent(GtkWidget *w, GdkEvent *e, Client *c);
-static gboolean readsock(GIOChannel *s, GIOCondition ioc, gpointer unused);
 static void showview(WebKitWebView *v, Client *c);
 static GtkWidget *createwindow(Client *c);
 static gboolean loadfailedtls(WebKitWebView *v, gchar *uri,
@@ -292,7 +287,6 @@ static GdkDevice *gdkkb;
 static char *stylefile;
 static Parameter *curconfig;
 static int modparams[ParameterLast];
-static int spair[2];
 static char *windowclass = "Surf";
 static char *historyfile;
 static char *downloaddir;
@@ -365,7 +359,6 @@ usage(void)
 void
 setup(void)
 {
-	GIOChannel *gchanin;
 	GdkDisplay *gdpy;
 	int i, j;
 
@@ -396,18 +389,6 @@ setup(void)
 	certdir    = buildpath(certdir);
 
 	gdkkb = gdk_seat_get_keyboard(gdk_display_get_default_seat(gdpy));
-
-	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, spair) < 0) {
-		fputs("Unable to create sockets\n", stderr);
-		spair[0] = spair[1] = -1;
-	} else {
-		gchanin = g_io_channel_unix_new(spair[0]);
-		g_io_channel_set_encoding(gchanin, NULL, NULL);
-		g_io_channel_set_flags(gchanin, g_io_channel_get_flags(gchanin)
-				       | G_IO_FLAG_NONBLOCK, NULL);
-		g_io_channel_set_close_on_unref(gchanin, TRUE);
-		g_io_add_watch(gchanin, G_IO_IN, readsock, NULL);
-	}
 
 	for (i = 0; i < LENGTH(certs); ++i) {
 		if (!regcomp(&(certs[i].re), certs[i].regex, REG_EXTENDED)) {
@@ -1090,8 +1071,6 @@ spawn(Client *c, const Arg *a)
 	if (fork() == 0) {
 		if (dpy)
 			close(ConnectionNumber(dpy));
-		close(spair[0]);
-		close(spair[1]);
 		setsid();
 		execvp(((char **)a->v)[0], (char **)a->v);
 		fprintf(stderr, "%s: execvp %s", argv0, ((char **)a->v)[0]);
@@ -1130,8 +1109,6 @@ cleanup(void)
 	while (clients)
 		destroyclient(clients);
 
-	close(spair[0]);
-	close(spair[1]);
 	g_free(cookiefile);
 	g_free(scriptfile);
 	g_free(stylefile);
@@ -1215,8 +1192,6 @@ newview(Client *c, WebKitWebView *rv)
 
 		g_signal_connect(G_OBJECT(context), "download-started",
 		                 G_CALLBACK(downloadstarted), c);
-		g_signal_connect(G_OBJECT(context), "initialize-web-extensions",
-		                 G_CALLBACK(initwebextensions), c);
 
 		v = g_object_new(WEBKIT_TYPE_WEB_VIEW,
 		    "settings", settings,
@@ -1256,44 +1231,6 @@ newview(Client *c, WebKitWebView *rv)
 	 * default white canvas, once the web process starts painting */
 	webkit_web_view_set_background_color(v, &bgcolor);
 	return v;
-}
-
-static gboolean
-readsock(GIOChannel *s, GIOCondition ioc, gpointer unused)
-{
-	static char msg[MSGBUFSZ];
-	GError *gerr = NULL;
-	gsize msgsz;
-
-	if (g_io_channel_read_chars(s, msg, sizeof(msg), &msgsz, &gerr) !=
-	    G_IO_STATUS_NORMAL) {
-		if (gerr) {
-			fprintf(stderr, "surf: error reading socket: %s\n",
-				gerr->message);
-			g_error_free(gerr);
-		}
-		return TRUE;
-	}
-	if (msgsz < 2) {
-		fprintf(stderr, "surf: message too short: %d\n", msgsz);
-		return TRUE;
-	}
-
-	return TRUE;
-}
-
-void
-initwebextensions(WebKitWebContext *wc, Client *c)
-{
-	GVariant *gv;
-
-	if (spair[1] < 0)
-		return;
-
-	gv = g_variant_new("i", spair[1]);
-
-	webkit_web_context_set_web_extensions_initialization_user_data(wc, gv);
-	webkit_web_context_set_web_extensions_directory(wc, WEBEXTDIR);
 }
 
 GtkWidget *
@@ -2105,36 +2042,16 @@ zoom(Client *c, const Arg *a)
 	curconfig[ZoomLevel].val.f = webkit_web_view_get_zoom_level(c->view);
 }
 
-static void
-msgext(Client *c, char type, const Arg *a)
-{
-	static char msg[MSGBUFSZ];
-	int ret;
-
-	if (spair[0] < 0)
-		return;
-
-	if ((ret = snprintf(msg, sizeof(msg), "%c%c%c", c->pageid, type, a->i))
-	    >= sizeof(msg)) {
-		fprintf(stderr, "surf: message too long: %d\n", ret);
-		return;
-	}
-
-	if (send(spair[0], msg, ret, 0) != ret)
-		fprintf(stderr, "surf: error sending: %u%c%d (%d)\n",
-			c->pageid, type, a->i, ret);
-}
-
 void
 scrollv(Client *c, const Arg *a)
 {
-	msgext(c, 'v', a);
+	evalscript(c, "window.scrollBy(0,window.innerHeight/100*%d);", a->i);
 }
 
 void
 scrollh(Client *c, const Arg *a)
 {
-	msgext(c, 'h', a);
+	evalscript(c, "window.scrollBy(window.innerWidth/100*%d,0);", a->i);
 }
 
 void
