@@ -149,7 +149,7 @@ typedef struct Client {
 	Window xid;
 	guint64 pageid;
 	int progress, fullscreen, https, insecure, errorpage;
-	const char *title, *overtitle, *targeturi;
+	char *title, *overtitle, *targeturi;
 	const char *needle;
 	struct Client *next;
 } Client;
@@ -197,6 +197,7 @@ static void loaduri(Client *c, const Arg *a);
 static const char *geturi(Client *c);
 static void setatom(Client *c, int a, const char *v);
 static const char *getatom(Client *c, int a);
+static void setstring(char **s, const char *v);
 static void updatetitle(Client *c);
 static void updatehistory(Client* c, const char *uri);
 static void gettogglestats(Client *c);
@@ -682,6 +683,21 @@ getatom(Client *c, int a)
 	return buf;
 }
 
+/*
+ * Store a private copy of v in *s, freeing the previous one: the
+ * strings handed out by WebKit are only borrowed and may be
+ * released by its process at any time.
+ */
+static void
+setstring(char **s, const char *v)
+{
+	char *n;
+
+	n = v ? g_strdup(v) : NULL;
+	g_free(*s);
+	*s = n;
+}
+
 void
 updatetitle(Client *c)
 {
@@ -1100,6 +1116,9 @@ destroyclient(Client *c)
 		p->next = c->next;
 	else
 		clients = c->next;
+	g_free(c->title);
+	g_free(c->overtitle);
+	g_free(c->targeturi);
 	free(c);
 }
 
@@ -1348,7 +1367,7 @@ winevent(GtkWidget *w, GdkEvent *e, Client *c)
 
 	switch (e->type) {
 	case GDK_ENTER_NOTIFY:
-		c->overtitle = c->targeturi;
+		setstring(&c->overtitle, c->targeturi);
 		updatetitle(c);
 		break;
 	case GDK_KEY_PRESS:
@@ -1365,7 +1384,7 @@ winevent(GtkWidget *w, GdkEvent *e, Client *c)
 			}
 		}
 	case GDK_LEAVE_NOTIFY:
-		c->overtitle = NULL;
+		setstring(&c->overtitle, NULL);
 		updatetitle(c);
 		break;
 	case GDK_WINDOW_STATE:
@@ -1529,7 +1548,7 @@ loadchanged(WebKitWebView *v, WebKitLoadEvent e, Client *c)
 	switch (e) {
 	case WEBKIT_LOAD_STARTED:
 		setatom(c, AtomUri, uri);
-		c->title = uri;
+		setstring(&c->title, uri);
 		c->https = c->insecure = 0;
 		seturiparameters(c, uri, loadtransient);
 		if (c->errorpage)
@@ -1539,12 +1558,12 @@ loadchanged(WebKitWebView *v, WebKitLoadEvent e, Client *c)
 		break;
 	case WEBKIT_LOAD_REDIRECTED:
 		setatom(c, AtomUri, uri);
-		c->title = uri;
+		setstring(&c->title, uri);
 		seturiparameters(c, uri, loadtransient);
 		break;
 	case WEBKIT_LOAD_COMMITTED:
 		setatom(c, AtomUri, uri);
-		c->title = uri;
+		setstring(&c->title, uri);
 		seturiparameters(c, uri, loadcommitted);
 		c->https = webkit_web_view_get_tls_info(c->view, &c->cert,
 		                                        &c->tlserr);
@@ -1574,7 +1593,7 @@ progresschanged(WebKitWebView *v, GParamSpec *ps, Client *c)
 void
 titlechanged(WebKitWebView *view, GParamSpec *ps, Client *c)
 {
-	c->title = webkit_web_view_get_title(c->view);
+	setstring(&c->title, webkit_web_view_get_title(c->view));
 	updatetitle(c);
 }
 
@@ -1588,15 +1607,18 @@ mousetargetchanged(WebKitWebView *v, WebKitHitTestResult *h, guint modifiers,
 	c->mousepos = h;
 
 	if (hc & OnLink)
-		c->targeturi = webkit_hit_test_result_get_link_uri(h);
+		setstring(&c->targeturi,
+			webkit_hit_test_result_get_link_uri(h));
 	else if (hc & OnImg)
-		c->targeturi = webkit_hit_test_result_get_image_uri(h);
+		setstring(&c->targeturi,
+			webkit_hit_test_result_get_image_uri(h));
 	else if (hc & OnMedia)
-		c->targeturi = webkit_hit_test_result_get_media_uri(h);
+		setstring(&c->targeturi,
+			webkit_hit_test_result_get_media_uri(h));
 	else
-		c->targeturi = NULL;
+		setstring(&c->targeturi, NULL);
 
-	c->overtitle = c->targeturi;
+	setstring(&c->overtitle, c->targeturi);
 	updatetitle(c);
 }
 
