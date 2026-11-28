@@ -250,8 +250,6 @@ static void insecurecontent(WebKitWebView *v, WebKitInsecureContentEvent e,
 			    Client *c);
 static void downloadstarted(WebKitWebContext *wc, WebKitDownload *d,
 			    Client *c);
-static void responsereceived(WebKitDownload *d, GParamSpec *ps, Client *c);
-static void download(Client *c, WebKitURIResponse *r);
 static void webprocessterminated(WebKitWebView *v,
 				 WebKitWebProcessTerminationReason r,
 				 Client *c);
@@ -291,12 +289,26 @@ static Display *dpy;
 static Client *clients;
 static GdkDevice *gdkkb;
 static char *stylefile;
-static const char *useragent;
 static Parameter *curconfig;
 static int modparams[ParameterLast];
 static int spair[2];
 static char *windowclass = "Surf";
 static char *historyfile;
+static char *downloaddir;
+
+typedef struct {
+	WebKitDownload *download;
+	char *name;
+	char *dest;
+	guint64 total;
+	guint64 last_bytes;
+	gint64 last_time;
+	gdouble last_progress;
+	gboolean finished;
+} DownloadTracker;
+
+static GList *dls;
+static guint dl_timeout;
 char *argv0;
 
 static ParamName loadtransient[] = {
@@ -1145,7 +1157,6 @@ newview(Client *c, WebKitWebView *rv)
 			webkit_settings_set_user_agent_with_application_details(
 			    settings, "Surf", VERSION);
 		}
-		useragent = webkit_settings_get_user_agent(settings);
 
 		contentmanager = webkit_user_content_manager_new();
 
@@ -1731,8 +1742,7 @@ decideresource(WebKitPolicyDecision *d, Client *c)
 	if (webkit_response_policy_decision_is_mime_type_supported(r)) {
 		webkit_policy_decision_use(d);
 	} else {
-		webkit_policy_decision_ignore(d);
-		download(c, res);
+		webkit_policy_decision_download(d);
 	}
 }
 
@@ -1742,25 +1752,251 @@ insecurecontent(WebKitWebView *v, WebKitInsecureContentEvent e, Client *c)
 	c->insecure = 1;
 }
 
+static void
+fmtbytes(char *buf, size_t len, guint64 bytes)
+{
+	if (bytes >= (guint64)1024 * 1024 * 1024)
+		snprintf(buf, len, "%.1f GiB", bytes / 1073741824.0);
+	else if (bytes >= (guint64)1024 * 1024)
+		snprintf(buf, len, "%.1f MiB", bytes / 1048576.0);
+	else if (bytes >= (guint64)1024)
+		snprintf(buf, len, "%.1f KiB", bytes / 1024.0);
+	else
+		snprintf(buf, len, "%" PRIu64 " B", bytes);
+}
+
+static void
+refreshtracker(DownloadTracker *t)
+{
+	WebKitURIResponse *r = webkit_download_get_response(t->download);
+	const char *name;
+	char *base;
+
+	if (!r)
+		return;
+
+	if (t->total == 0)
+		t->total = webkit_uri_response_get_content_length(r);
+
+	/* the response name is only for logging: t->dest is the path we asked
+	 * WebKit for, and "."/".." are never valid file names anyway */
+	name = webkit_uri_response_get_suggested_filename(r);
+	if (!name || !*name)
+		return;
+	base = g_path_get_basename(name);
+	if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+		g_free(base);
+		return;
+	}
+
+	/* only improve the name we are still logging: once a download has
+	 * failed or finished, t->name must not change under logdownload() */
+	if (!t->finished && (!t->name || strcmp(t->name, base) != 0)) {
+		g_free(t->name);
+		t->name = base;
+	} else
+		g_free(base);
+}
+
+static void
+logdownload(DownloadTracker *t, const char *status)
+{
+	char cur[32], tot[32];
+	guint64 bytes;
+	gdouble progress, secs, speed;
+	gint64 now;
+
+	bytes = webkit_download_get_received_data_length(t->download);
+	progress = webkit_download_get_estimated_progress(t->download);
+	if (progress > 1.0)
+		progress = 1.0;
+	refreshtracker(t);
+	now = g_get_real_time();
+
+	secs = 0.0;
+	speed = 0.0;
+	if (t->last_time > 0 && now > t->last_time) {
+		secs = (gdouble)(now - t->last_time) / 1000000.0;
+		if (secs > 0 && bytes >= t->last_bytes)
+			speed = (gdouble)(bytes - t->last_bytes) / secs;
+	}
+
+	fmtbytes(cur, sizeof(cur), bytes);
+	if (t->total)
+		fmtbytes(tot, sizeof(tot), t->total);
+	else
+		snprintf(tot, sizeof(tot), "?");
+
+	printf("[download] %s %s/%s (%5.1f%%) %.2f MiB/s %s\n",
+	       t->name ? t->name : "download", cur, tot,
+	       progress * 100.0, speed / (1024.0 * 1024.0), status);
+	fflush(stdout);
+
+	t->last_bytes = bytes;
+	t->last_time = now;
+}
+
+static void
+downloadfinished(WebKitDownload *d, gpointer data)
+{
+	DownloadTracker *t = data;
+
+	(void)d;
+	if (!t->finished) {
+		t->finished = TRUE;
+		logdownload(t, "done");
+	}
+}
+
+static void
+downloadfailed(WebKitDownload *d, GError *e, gpointer data)
+{
+	DownloadTracker *t = data;
+	char reason[128];
+
+	(void)d;
+	if (t->finished)
+		return;
+
+	t->finished = TRUE;
+	snprintf(reason, sizeof(reason), "failed: %s",
+	         e ? e->message : "unknown error");
+	logdownload(t, reason);
+}
+
+
+static gboolean
+downloadpoll(gpointer data)
+{
+	GList *l, *next;
+	DownloadTracker *t;
+	guint64 bytes;
+	gdouble progress;
+	int active = 0;
+
+	(void)data;
+
+	for (l = dls; l; l = l->next) {
+		t = l->data;
+		if (t->finished)
+			continue;
+
+		/* no response yet: nothing to report or judge */
+		if (!webkit_download_get_response(t->download))
+			continue;
+
+		refreshtracker(t);
+		bytes = webkit_download_get_received_data_length(t->download);
+		progress = webkit_download_get_estimated_progress(t->download);
+
+		/* only log when the transfer moved, so a stall does not look
+		 * like progress; "finished" and "failed" end the download */
+		if (bytes != t->last_bytes || progress > t->last_progress) {
+			logdownload(t, "downloading");
+			t->last_progress = progress;
+		}
+	}
+
+	for (l = dls; l; l = next) {
+		next = l->next;
+		t = l->data;
+		if (t->finished) {
+			g_signal_handlers_disconnect_by_data(
+			    G_OBJECT(t->download), t);
+			g_object_unref(G_OBJECT(t->download));
+			g_free(t->name);
+			g_free(t->dest);
+			g_free(t);
+			dls = g_list_delete_link(dls, l);
+		} else {
+			active++;
+		}
+	}
+
+	if (active == 0) {
+		dl_timeout = 0;
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+static gboolean
+decidedestination(WebKitDownload *d, const gchar *suggested_filename,
+                  gpointer data)
+{
+	DownloadTracker *t = data;
+	const char *name;
+	char *dest, *safe;
+
+	if (!downloaddir)
+		downloaddir = g_build_filename(g_get_home_dir(), "Downloads",
+		                               NULL);
+	if (g_mkdir_with_parents(downloaddir, 0700) < 0)
+		fprintf(stderr, "failed to create download directory %s\n",
+		        downloaddir);
+
+	name = (suggested_filename && *suggested_filename) ?
+	       suggested_filename : "download";
+	/* the suggested name comes from the network: keep it inside downloaddir,
+	 * and never let "." or ".." become the destination file */
+	safe = g_path_get_basename(name);
+	if (!strcmp(safe, ".") || !strcmp(safe, "..")) {
+		g_free(safe);
+		safe = g_strdup("download");
+	}
+
+	g_free(t->name);
+	t->name = g_strdup(safe);
+
+	dest = g_build_filename(downloaddir, safe, NULL);
+	webkit_download_set_allow_overwrite(d, FALSE);
+	webkit_download_set_destination(d, dest);
+
+	/* log the destination WebKit settled on, not just the one we asked for:
+	 * with allow-overwrite off it rejects a name that already exists
+	 * ("failed: ... File exists") instead of silently clobbering it */
+	g_free(t->dest);
+	t->dest = g_strdup(webkit_download_get_destination(d));
+	if (!t->dest)
+		t->dest = g_strdup(dest);
+	printf("[download] saving to %s\n", t->dest);
+	fflush(stdout);
+
+	g_free(dest);
+	g_free(safe);
+
+	return TRUE;
+}
+
 void
 downloadstarted(WebKitWebContext *wc, WebKitDownload *d, Client *c)
 {
-	g_signal_connect(G_OBJECT(d), "notify::response",
-	                 G_CALLBACK(responsereceived), c);
-}
+	DownloadTracker *t;
+	WebKitURIRequest *request = webkit_download_get_request(d);
 
-void
-responsereceived(WebKitDownload *d, GParamSpec *ps, Client *c)
-{
-	download(c, webkit_download_get_response(d));
-	webkit_download_cancel(d);
-}
+	(void)wc;
+	(void)c;
 
-void
-download(Client *c, WebKitURIResponse *r)
-{
-	Arg a = (Arg)DOWNLOAD(webkit_uri_response_get_uri(r), geturi(c));
-	spawn(c, &a);
+	t = g_new0(DownloadTracker, 1);
+	t->download = d;
+	t->last_time = g_get_real_time();
+
+	if (request)
+		t->name = g_strdup(webkit_uri_request_get_uri(request));
+
+	/* keep the download alive until we have logged how it ended */
+	g_object_ref(G_OBJECT(d));
+	g_signal_connect(G_OBJECT(d), "decide-destination",
+	                 G_CALLBACK(decidedestination), t);
+	g_signal_connect(G_OBJECT(d), "finished",
+	                 G_CALLBACK(downloadfinished), t);
+	g_signal_connect(G_OBJECT(d), "failed",
+	                 G_CALLBACK(downloadfailed), t);
+
+	dls = g_list_prepend(dls, t);
+	if (dl_timeout == 0)
+		dl_timeout = g_timeout_add(1000, downloadpoll, NULL);
 }
 
 void
