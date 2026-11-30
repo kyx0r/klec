@@ -491,7 +491,7 @@ r() { grep -n -r "$@" . ; }
 calc() { exp=$(echo "$*" | sed 's/\[/\(/g; s/\]/\)/g; s/x/\*/g'); echo $((exp)); }
 rnm() { arg="$1"; shift; ffor "$(ls)" mv '$(echo $p | sed "$arg")'; }
 cdls() { ps1; \cd "$@" && l; }
-_cd() { ps1; \cd "$@"; }
+cd_ps1() { ps1; \cd "$@"; }
 cdlsn() {
 	case $CDSTACK in *"c$1"|*"c$1"c*) true;; *) export CDSTACK="${CDSTACK}c$1" ;; esac
 	export PS1="$ID_PS1\[\e[1;35m\]$1\[\e[1;32m\]\w\[\e[m\] "
@@ -516,7 +516,7 @@ replace() {
 	tail -n "+$(($2 + 1))" "$1" >> "$tmp"
 	mv "$tmp" "$1"
 }
-alias cd='_cd'
+alias cd='cd_ps1'
 alias d='cdls'
 alias vv='cdls -'
 alias csc='unset CDSTACK'
