@@ -669,6 +669,7 @@ compr() {
 	*.tar.gz)  tar czf "$FILE" "${FILE%???????}"  ;;
 	*.tgz)     tar czf "$FILE" "${FILE%????}"   ;;
 	*.tar.xz)  tar cJf "$FILE" "${FILE%???????}"  ;;
+	*.tar)     tar cf "$FILE" "${FILE%????}"    ;;
 	*.xz)      xz -z -c -9  "${FILE%???}" > "$FILE" ;;
 	*)         echo "Filetype not recognized" ;;
 	esac
