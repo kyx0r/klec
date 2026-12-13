@@ -5,6 +5,7 @@
 #include <sys/file.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <dirent.h>
 #include <libgen.h>
 #include <limits.h>
 #include <pwd.h>
@@ -210,6 +211,7 @@ static const char *getstyle(const char *uri);
 static void setstyle(Client *c, const char *file);
 static void runscript(Client *c);
 static void evalscript(Client *c, const char *jsstr, ...);
+static void registeruserscripts(WebKitUserContentManager *cm);
 static void updatewinid(Client *c);
 static void handleplumb(Client *c, const char *uri);
 static void newwindow(Client *c, const Arg *a, int noembed);
@@ -384,6 +386,7 @@ setup(void)
 	/* dirs and files */
 	cookiefile = buildfile(cookiefile);
 	scriptfile = buildfile(scriptfile);
+	userscriptdir = buildpath(userscriptdir);
 	historyfile = buildfile(HISTORY_FILE);
 	cachedir   = buildpath(cachedir);
 	certdir    = buildpath(certdir);
@@ -1012,6 +1015,50 @@ setstyle(Client *c, const char *file)
 }
 
 void
+registeruserscripts(WebKitUserContentManager *cm)
+{
+	DIR *dir;
+	struct dirent *ent;
+
+	if (!(dir = opendir(userscriptdir))) {
+		fprintf(stderr, "Could not open userscript dir: %s\n",
+		        userscriptdir);
+		return;
+	}
+
+	while ((ent = readdir(dir))) {
+		gchar *path, *script;
+		gsize len;
+		WebKitUserScript *us;
+
+		if (ent->d_name[0] == '.' ||
+		    !g_str_has_suffix(ent->d_name, ".js"))
+			continue;
+
+		path = g_build_filename(userscriptdir, ent->d_name, NULL);
+		if (!g_file_get_contents(path, &script, &len, NULL) || !len) {
+			fprintf(stderr, "Could not read userscript: %s\n", path);
+			g_free(path);
+			continue;
+		}
+		g_free(path);
+
+		/* Injected at DOCUMENT_START, in every frame, in the page's
+		 * own world: the hooks are live before the first page script
+		 * runs, and therefore before it fires its ad requests. */
+		us = webkit_user_script_new(script,
+		    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+		    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+		    NULL, NULL);
+		webkit_user_content_manager_add_script(cm, us);
+		g_object_unref(us);
+		g_free(script);
+	}
+
+	closedir(dir);
+}
+
+void
 runscript(Client *c)
 {
 	gchar *script;
@@ -1157,6 +1204,7 @@ newview(Client *c, WebKitWebView *rv)
 		}
 
 		contentmanager = webkit_user_content_manager_new();
+		registeruserscripts(contentmanager);
 
 		context = webkit_web_context_new_with_website_data_manager(
 		          webkit_website_data_manager_new(
