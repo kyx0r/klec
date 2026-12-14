@@ -420,6 +420,58 @@
 
 	var wasad = false;
 
+	/* Was the main video playing when the ad came in? YouTube may pause it
+	 * a few frames before any ad marker shows, so remember when it was last
+	 * seen playing rather than only its state at the instant the ad starts. */
+	var lastplaying = 0;
+	var wasplaying = false;
+	/* After an ad that interrupted playback, keep nudging the main video
+	 * back into play until this deadline; YouTube sometimes hands it back
+	 * paused, which used to need a manual space press. */
+	var resumeuntil = 0;
+	var lastresume = 0;
+
+	/* A real user pausing (or doing anything) during the resume window wins:
+	 * never fight a deliberate pause. */
+	function userinput(e) {
+		if (e.isTrusted)
+			resumeuntil = 0;
+	}
+	window.addEventListener('keydown', userinput, true);
+	window.addEventListener('pointerdown', userinput, true);
+
+	function resumemain(v) {
+		var now = Date.now();
+		if (!resumeuntil)
+			return;
+		if (now > resumeuntil) {
+			resumeuntil = 0;
+			report('play', 'resume-timeout');
+			return;
+		}
+		if (!v || v.ended)
+			return;
+		if (!v.paused) {
+			/* Playing on its own again; done. */
+			resumeuntil = 0;
+			return;
+		}
+		if (now - lastresume < 250)
+			return;
+		lastresume = now;
+		/* The player API keeps YouTube's UI state in sync; the raw play()
+		 * is the fallback when the API is not exposed. */
+		var mp = document.getElementById('movie_player');
+		try { if (mp && typeof mp.playVideo === 'function') mp.playVideo(); } catch (e) {}
+		try {
+			var p = v.play();
+			if (p && p.catch)
+				p.catch(function () {});
+		} catch (e) {}
+		stats.play++;
+		report('play', 'resume-main');
+	}
+
 	function playskip() {
 		var v = playvideo();
 		var mark = anyshown(ADMARK);
@@ -434,8 +486,14 @@
 				wasad = false;
 				report('adend', v ? {
 					dur: +(v.duration || 0).toFixed(1),
-					t: +v.currentTime.toFixed(1)
+					t: +v.currentTime.toFixed(1),
+					resume: wasplaying
 				} : null);
+				/* The ad cut into playback: make sure the main video picks
+				 * back up instead of sitting paused after the ad. */
+				if (wasplaying)
+					resumeuntil = Date.now() + 5000;
+				wasplaying = false;
 			}
 			/* Ad gone: hand the player back the state we took from it. */
 			if (v && v.__ytadrate !== undefined) {
@@ -444,15 +502,24 @@
 				delete v.__ytadrate;
 				delete v.__ytadmuted;
 			}
+			resumemain(v);
+			if (v && !v.paused && !v.ended)
+				lastplaying = Date.now();
 			return;
 		}
 
 		if (!wasad) {
 			wasad = true;
+			/* Playing now, playing a moment ago, or still owed a resume from
+			 * a previous ad in the same pod: resume once the ad is over. */
+			wasplaying = !!(v && !v.paused && !v.ended) ||
+			             Date.now() - lastplaying < 1500 || resumeuntil > 0;
+			resumeuntil = 0;
 			report('adstart', v ? {
 				mark: mark,
 				dur: +(v.duration || 0).toFixed(1),
-				t: +v.currentTime.toFixed(1)
+				t: +v.currentTime.toFixed(1),
+				playing: wasplaying
 			} : { mark: mark });
 		}
 
