@@ -49,6 +49,8 @@ install: all
 	sed "s/VERSION/$(VERSION)/g" < surf.1 > $(DESTDIR)$(MANPREFIX)/man1/surf.1
 	chmod 644 $(DESTDIR)$(MANPREFIX)/man1/surf.1
 	cp script.js $(HOME)/.config/surf
+	mkdir -p $(HOME)/.config/surf/userscripts
+	cp -f ytadblock.js $(HOME)/.config/surf/userscripts/youtube-adblock.js
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/surf
