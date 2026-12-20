@@ -212,6 +212,9 @@ static void setstyle(Client *c, const char *file);
 static void runscript(Client *c);
 static void evalscript(Client *c, const char *jsstr, ...);
 static void registeruserscripts(WebKitUserContentManager *cm);
+
+static void consolemessage(WebKitUserContentManager *cm,
+                           WebKitJavascriptResult *js_result, gpointer data);
 static void updatewinid(Client *c);
 static void handleplumb(Client *c, const char *uri);
 static void newwindow(Client *c, const Arg *a, int noembed);
@@ -1014,11 +1017,36 @@ setstyle(Client *c, const char *file)
 	g_free(style);
 }
 
+/* Userscripts have no console of their own: route their messages to
+ * stderr so the resume/ad bookkeeping can be followed from a terminal.
+ * webkit2gtk-4.1 hands over a WebKitJavascriptResult, not loose strings. */
+static void
+consolemessage(WebKitUserContentManager *cm, WebKitJavascriptResult *js_result,
+               gpointer data)
+{
+	JSCValue *value;
+	gchar *msg;
+
+	(void)cm;
+	(void)data;
+
+	value = webkit_javascript_result_get_js_value(js_result);
+	if (!value)
+		return;
+	msg = jsc_value_to_string(value);
+	if (msg) {
+		g_printerr("[js] %s\n", msg);
+		g_free(msg);
+	}
+}
+
 void
 registeruserscripts(WebKitUserContentManager *cm)
 {
 	DIR *dir;
 	struct dirent *ent;
+	webkit_user_content_manager_register_script_message_handler(cm, "ytad");
+	g_signal_connect(cm, "script-message-received::ytad", G_CALLBACK(consolemessage), NULL);
 
 	if (!(dir = opendir(userscriptdir))) {
 		fprintf(stderr, "Could not open userscript dir: %s\n",
