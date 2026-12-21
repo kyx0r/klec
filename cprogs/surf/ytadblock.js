@@ -5,10 +5,14 @@
  * own world, so these hooks are live before the first page script runs and
  * therefore before it fires its ad requests.
  *
- * Three independent layers; one failing leaves the others intact.
- *   1. network   - abort ad XHR / fetch / beacon requests.
- *   2. dom       - hide and remove ad nodes, and keep them gone.
- *   3. playback  - skip or fast-forward the ad that still plays.
+ * Playback only, on purpose. The earlier network layer (stubbed
+ * XHR/fetch/beacon answers for ad requests) and DOM layer (injected
+ * hiding CSS, deleting ad nodes) are exactly what YouTube's
+ * adblock detection fingerprints, and they kept the ads from ever
+ * reaching this layer at all. So ad requests are left alone and ad
+ * nodes are left in the DOM; this script only watches the player,
+ * presses the player's own skip/close controls, fast-forwards the
+ * ad that still plays, and resumes the main video afterwards.
  */
 (function () {
 	'use strict';
@@ -20,22 +24,22 @@
 	var HOST = location.hostname;
 	var ONYTHOST = /(^|\.)(youtube(-nocookie)?\.com|youtu\.be)$/i.test(HOST);
 	/* ?ytadblock=1 forces the script on any host, for local testing. */
-	/* Debug channel, off unless ?ytadreport=1 is in the URL. Reports go over
+	/* Debug channel: report() also posts to surf's ytad handler (surf.c consolemessage) for stderr. The beacon below is off unless ?ytadreport=1 is in the URL. Reports go over
 	 * HTTPS because an http:// endpoint is mixed-content-blocked from https
 	 * pages, which is exactly what youtube.com is; surf is run with -t so the
 	 * self-signed cert is accepted. */
 	var REPORT = location.href.indexOf('ytadreport=1') !== -1
 	           ? 'https://127.0.0.1:8443/r' : null;
-	var stats = { net: 0, dom: 0, play: 0 };
-	var blocked = [];
+	var stats = { play: 0 };
 
 	function report(kind, data) {
 		try {
 			var p = JSON.stringify({
 				k: kind, h: HOST, u: location.href,
 				d: data === undefined ? null : data,
-				s: [ stats.net, stats.dom, stats.play ]
+				s: [ stats.play ]
 			});
+			try { window.webkit.messageHandlers.ytad.postMessage(kind + ' ' + p); } catch (e) {}
 			if (REPORT && navigator.sendBeacon)
 				navigator.sendBeacon(REPORT, p);
 		} catch (e) {}
@@ -48,199 +52,6 @@
 	var ACTIVE = ONYTHOST || location.href.indexOf('ytadblock=1') !== -1;
 	if (!ACTIVE)
 		return;
-
-	/* ------------------------------------------------------------------ *
-	 * 1. network layer
-	 * ------------------------------------------------------------------ */
-
-	/* Ad-only hosts and ad-only paths. Deliberately conservative: nothing
-	 * here is needed to play a video. */
-	var ADURL = [
-		'/pagead/', 'youtube.com/pagead', 'doubleclick.net',
-		'googlesyndication.com', 'googleadservices.com',
-		'googletagservices.com', 'adservice.google', '2mdn.net',
-		'/get_midroll_info', '/get_midroll', 'youtube.com/ptracking',
-		'/ptracking', '/api/stats/ads', '/api/stats/ws', '/api/stats/qoe',
-		'/api/stats/playback', '/api/ad_hit_play', 'youtubei/v1/get_ad',
-		'/ads/segment', '/myads/', '/aclk?', '/pcs/activeview',
-		'/errorTrack', '/api/stats/ablp', 'youtube.com/ad_source'
-	];
-
-	function isad(u) {
-		if (!u)
-			return false;
-		u = String(u).toLowerCase();
-		for (var i = 0; i < ADURL.length; i++)
-			if (u.indexOf(ADURL[i]) !== -1)
-				return true;
-		return false;
-	}
-
-	function note(u) {
-		stats.net++;
-		if (blocked.length < 40)
-			blocked.push(String(u).slice(0, 160));
-		report('net', String(u).slice(0, 160));
-	}
-
-	/* XMLHttpRequest: never connect, and answer as an empty 200 so callers
-	 * treat it as "no ad" instead of retrying. */
-	var xopen = XMLHttpRequest.prototype.open;
-	var xsend = XMLHttpRequest.prototype.send;
-
-	/* open() always runs for real: page code calls setRequestHeader() right
-	 * after open(), and an UNSENT xhr throws InvalidStateError there, which
-	 * would take the rest of the page script down with it. */
-	XMLHttpRequest.prototype.open = function (m, u) {
-		if (isad(u)) {
-			this.__ytad = 1;
-			this.__ytadurl = u;
-		}
-		return xopen.apply(this, arguments);
-	};
-
-	XMLHttpRequest.prototype.send = function () {
-		var x = this;
-		if (!x.__ytad)
-			return xsend.apply(x, arguments);
-
-		note(x.__ytadurl);
-		Object.defineProperty(x, 'readyState', {
-			get: function () { return 4; }, configurable: true });
-		Object.defineProperty(x, 'status', {
-			get: function () { return 200; }, configurable: true });
-		Object.defineProperty(x, 'responseText', {
-			get: function () { return '{}'; }, configurable: true });
-		Object.defineProperty(x, 'response', {
-			get: function () { return '{}'; }, configurable: true });
-		setTimeout(function () {
-			x.dispatchEvent(new Event('readystatechange'));
-			x.dispatchEvent(new ProgressEvent('load'));
-			x.dispatchEvent(new ProgressEvent('loadend'));
-		}, 0);
-	};
-
-	/* fetch: resolve empty rather than reject, for the same reason. */
-	if (window.fetch) {
-		var ofetch = window.fetch;
-		window.fetch = function (input, init) {
-			var u = (input && input.url) ? input.url : input;
-			if (isad(u)) {
-				note(u);
-				return Promise.resolve(new Response('', {
-					status: 200, statusText: ''
-				}));
-			}
-			return ofetch.apply(this, arguments);
-		};
-	}
-
-	/* beacon: swallow outright, it is fire-and-forget telemetry. */
-	if (navigator.sendBeacon) {
-		var ob = navigator.sendBeacon.bind(navigator);
-		navigator.sendBeacon = function (u, d) {
-			if (isad(u)) {
-				note(u);
-				return true;
-			}
-			return ob(u, d);
-		};
-	}
-
-	/* Resource-timing sweep catches anything that slipped through. */
-	function sweepresources() {
-		try {
-			var e = performance.getEntriesByType('resource');
-			for (var i = 0; i < e.length; i++)
-				if (isad(e[i].name) && blocked.indexOf(e[i].name) === -1)
-					note(e[i].name);
-		} catch (err) {}
-	}
-
-	/* ------------------------------------------------------------------ *
-	 * 2. dom layer
-	 * ------------------------------------------------------------------ */
-
-	var ADEL = [
-		'ytd-companion-slot-renderer', 'ytd-promoted-sparkles-web-renderer',
-		'ytd-promoted-video-renderer', 'ytd-display-ad-renderer',
-		'ytd-in-feed-ad-layout-renderer', 'ytd-ad-slot-renderer',
-		'ytd-banner-promo-renderer', 'ytd-statement-banner-renderer',
-		'ytd-masthead-ad-renderer', 'ytd-search-pyv-renderer',
-		'#player-ads', '#masthead-ad', '.companion-ad-renderer',
-		'.ytd-ad-slot-renderer', '.ytd-display-ad-renderer',
-		'[id^="ad-slot"]', 'ins.ytmad',
-		/* Overlay ads: a still image or text panel laid over the video with a
-		 * link to the advertiser in the middle. */
-		'.ytp-ad-overlay-slot', '.ytp-ad-image-overlay',
-		'.ytp-ad-text-overlay', '.ytp-ad-overlay-ad-url-container',
-		'.ytp-ad-overlay-subtitle-container', '.ytp-ad-overlay-title',
-		'.ytp-ad-pingback'
-	];
-	var SEL = ADEL.join(',');
-
-	var css = ADEL.map(function (s) { return s + '{display:none!important}'; })
-	              .join('\n');
-
-	function injectstyle() {
-		if (document.getElementById('ytadblock-style') ||
-		    !document.documentElement)
-			return;
-		var st = document.createElement('style');
-		st.id = 'ytadblock-style';
-		st.textContent = css;
-		(document.head || document.documentElement).appendChild(st);
-	}
-	injectstyle();
-	if (!document.getElementById('ytadblock-style'))
-		document.addEventListener('DOMContentLoaded', injectstyle);
-
-	function killads(root) {
-		var nodes = (root || document).querySelectorAll(SEL);
-		for (var i = 0; i < nodes.length; i++) {
-			var n = nodes[i];
-			if (n.__ytaddead)
-				continue;
-			n.__ytaddead = 1;
-			stats.dom++;
-			try { pressclosein(n); } catch (e) {}
-			n.remove();
-		}
-		if (nodes.length)
-			report('dom', nodes.length);
-		return nodes.length;
-	}
-
-	/* YouTube builds the feed and the player incrementally, so removing at
-	 * load is not enough: watch for new ad nodes for the life of the page. */
-	function watch() {
-		var mo = new MutationObserver(function (muts) {
-			for (var i = 0; i < muts.length; i++) {
-				var added = muts[i].addedNodes;
-				for (var j = 0; j < added.length; j++) {
-					var n = added[j];
-					if (n.nodeType !== 1)
-						continue;
-					if (n.matches(SEL)) {
-						n.__ytaddead = 1;
-						stats.dom++;
-						try { pressclosein(n); } catch (e) {}
-						n.remove();
-						report('dom', 1);
-					} else if (n.querySelector(SEL)) {
-						killads(n);
-					}
-				}
-			}
-		});
-		mo.observe(document.documentElement, {
-			childList: true, subtree: true
-		});
-	}
-	if (document.documentElement)
-		watch();
-	else
-		document.addEventListener('DOMContentLoaded', watch);
 
 	/* ------------------------------------------------------------------ *
 	 * 3. playback layer
@@ -331,12 +142,22 @@
 					clientX: r.left + r.width / 2,
 					clientY: r.top + r.height / 2
 				};
-				try { el.dispatchEvent(new PointerEvent('pointerdown', o)); } catch (e) {}
-				try { el.dispatchEvent(new MouseEvent('mousedown', o)); } catch (e) {}
-				try { el.dispatchEvent(new PointerEvent('pointerup', o)); } catch (e) {}
-				try { el.dispatchEvent(new MouseEvent('mouseup', o)); } catch (e) {}
-				try { el.dispatchEvent(new MouseEvent('click', o)); } catch (e) {}
-				try { el.click(); } catch (e) {}
+				var seq = function (t) {
+					try { t.dispatchEvent(new PointerEvent('pointerdown', o)); } catch (e) {}
+					try { t.dispatchEvent(new MouseEvent('mousedown', o)); } catch (e) {}
+					try { t.dispatchEvent(new PointerEvent('pointerup', o)); } catch (e) {}
+					try { t.dispatchEvent(new MouseEvent('mouseup', o)); } catch (e) {}
+					try { t.dispatchEvent(new MouseEvent('click', o)); } catch (e) {}
+					try { t.click(); } catch (e) {}
+				};
+				seq(el);
+				if (typeof el.closest === 'function') {
+					var host = el.closest('ytp-skip-ad-button-renderer,' +
+						'.ytp-ad-skip-button,.ytp-ad-skip-button-modern,' +
+						'.ytp-skip-ad-button');
+					if (host && host !== el && shown(host))
+						seq(host);
+				}
 				stats.play++;
 				report('play', 'skip:' + SKIPSEL[i]);
 				return true;
@@ -399,26 +220,163 @@
 		return false;
 	}
 
-	/* The dom layer removes the overlay panel outright; give its close
-	 * control one press first so the page's own dismissal handler runs. */
-	function pressclosein(root) {
-		var hit = false;
-		for (var i = 0; i < OVERCLOSE.length && !hit; i++) {
-			var els = root.querySelectorAll(OVERCLOSE[i]);
-			for (var j = 0; j < els.length && !hit; j++)
-				hit = pressel(els[j], 'overlay-close-dom:' + OVERCLOSE[i], 1);
-			if (!hit && root.matches(OVERCLOSE[i]))
-				hit = pressel(root, 'overlay-close-dom:' + OVERCLOSE[i], 1);
-		}
-		return hit;
-	}
-
 	function playvideo() {
 		return document.querySelector('video.html5-main-video') ||
 		       document.querySelector('video');
 	}
 
 	var wasad = false;
+	var lastadplay = 0;
+
+	/* Resume after an ad, without any key: 'k' toggles, so sent to a video
+	 * that has already started again it pauses it, and YouTube's own state
+	 * -- not the element's -- decides what 'k' means. v.play() does not
+	 * toggle, so it is safe to re-assert until the playhead really moves.
+	 * Whether the main video was playing is remembered from ad-free ticks
+	 * and 'playing'/'pause' events only: during an ad the same element
+	 * plays the ad, so its state at ad start says nothing about the main
+	 * video. The first ad on a page the user has never driven defaults to
+	 * resume: a pre-roll, where YouTube itself may have briefly played
+	 * then paused the main video before the ad took over. */
+	var lastplaying = 0;
+	var lastpaused = 0;
+	var wasplaying = false;
+	var resumeuntil = 0;
+	var resumev = null;
+	var lastresume = 0;
+	var resumect = -1;
+	var lastct = 0;
+	var goodticks = 0;
+	var lastuser = 0;
+	var userduringad = false;
+	var seenuser = false;
+	var adcount = 0;
+
+	function resuming() {
+		return !!(resumeuntil && Date.now() < resumeuntil);
+	}
+
+	/* Only keys that drive playback count as the user taking over:
+	 * 'f' for fullscreen or 'm' for mute must not cancel a resume. */
+	function isplaykey(e) {
+		return e.key === ' ' || e.key === 'k' || e.key === 'K' ||
+		       e.key === 'j' || e.key === 'l' ||
+		       e.key === 'ArrowLeft' || e.key === 'ArrowRight' ||
+		       e.key === 'ArrowUp' || e.key === 'ArrowDown';
+	}
+
+	function userrecent() {
+		return Date.now() - lastuser < 1500;
+	}
+
+	/* Trusted input only: our own synthetic events are untrusted and must
+	 * not cancel a resume, but a real key or pointer press wins over it. */
+	function userinput(e) {
+		if (!e.isTrusted)
+			return;
+		if (e.type === 'keydown' && !isplaykey(e))
+			return;
+		seenuser = true;
+		lastuser = Date.now();
+		if (wasad)
+			userduringad = true;
+		if (resuming()) {
+			resumeuntil = 0;
+			resumev = null;
+			report('play', 'resume-cancel-user');
+		}
+	}
+	window.addEventListener('keydown', userinput, true);
+	window.addEventListener('pointerdown', userinput, true);
+
+	document.addEventListener('playing', function (e) {
+		if (e.target && String(e.target.tagName || '').toLowerCase() === 'video' &&
+		    !anyshown(ADMARK))
+			lastplaying = Date.now();
+	}, true);
+	/* Only a genuine pause transition counts: the element starts out
+	 * paused at load, so polling v.paused would record a "user pause"
+	 * before any video has ever played. A re-pause inside a resume
+	 * window is YouTube undoing us, not the user. */
+	document.addEventListener('pause', function (e) {
+		if (e.target && String(e.target.tagName || '').toLowerCase() === 'video' &&
+		    !e.target.ended && !resuming() && !anyshown(ADMARK))
+			lastpaused = Date.now();
+	}, true);
+
+	/* Enforce the resume owed at ad end. Bounded, throttled, and closed
+	 * only by playhead progress: v.paused reads false while the playhead
+	 * is pinned during a source switch, and a resolved play() promise
+	 * does not prove playback either. */
+	function resumemain(v) {
+		var now = Date.now();
+		if (!resumeuntil || !resumev)
+			return;
+		if (v && v !== resumev) {
+			resumeuntil = 0;
+			resumev = null;
+			return;
+		}
+		if (!v)
+			return;
+		if (now > resumeuntil) {
+			resumeuntil = 0;
+			resumev = null;
+			report('play', 'resume-timeout');
+			return;
+		}
+		if (!v || v.ended) {
+			resumeuntil = 0;
+			resumev = null;
+			return;
+		}
+		if (userrecent()) {
+			resumeuntil = 0;
+			resumev = null;
+			report('play', 'resume-cancel-user');
+			return;
+		}
+		if (!isFinite(v.duration) || v.duration <= 0 ||
+		    (v.readyState !== undefined && v.readyState < 1))
+			return;
+		var ct = v.currentTime || 0;
+		if (resumect < 0) {
+			resumect = ct;
+			lastct = ct;
+			goodticks = 0;
+		} else {
+			if (ct - lastct > 0.05)
+				goodticks++;
+			else
+				goodticks = 0;
+			lastct = ct;
+			/* Two consecutive advancing ticks, not one jump: the
+			 * source switch seeks the playhead to the resume
+			 * position, which alone must not close the window. */
+			if (goodticks >= 2 && ct - resumect > 0.5) {
+				resumeuntil = 0;
+				resumev = null;
+				report('play', 'resume-ok');
+				return;
+			}
+		}
+		if (now - lastresume < 250)
+			return;
+		lastresume = now;
+		var p;
+		try {
+			p = v.play();
+		} catch (e) {
+			report('play', 'resume-error:' + ((e && e.name) || 'unknown'));
+			return;
+		}
+		if (p && typeof p.catch === 'function')
+			p.catch(function (e) {
+				report('play', 'resume-reject:' + ((e && e.name) || 'unknown'));
+			});
+		stats.play++;
+		report('play', 'resume-main');
+	}
 
 	function playskip() {
 		var v = playvideo();
@@ -432,28 +390,73 @@
 		if (!mark) {
 			if (wasad) {
 				wasad = false;
+				var resume = wasplaying && !userduringad &&
+				             !userrecent() && !!v;
 				report('adend', v ? {
 					dur: +(v.duration || 0).toFixed(1),
-					t: +v.currentTime.toFixed(1)
+					t: +v.currentTime.toFixed(1),
+					resume: resume
 				} : null);
+				if (resume) {
+					resumeuntil = Date.now() + 8000;
+					resumev = v;
+					resumect = -1;
+					lastct = 0;
+					goodticks = 0;
+					lastresume = 0;
+				} else {
+					resumeuntil = 0;
+					resumev = null;
+				}
+				wasplaying = false;
+				userduringad = false;
 			}
-			/* Ad gone: hand the player back the state we took from it. */
+			/* Ad gone: hand the player back the state we took from it,
+			 * before any resume attempt, so play() runs at the user's
+			 * rate and mute. */
 			if (v && v.__ytadrate !== undefined) {
 				try { v.playbackRate = v.__ytadrate; } catch (e) {}
 				try { v.muted = v.__ytadmuted; } catch (e) {}
 				delete v.__ytadrate;
 				delete v.__ytadmuted;
 			}
+			if (v && !v.paused && !v.ended)
+				lastplaying = Date.now();
+			resumemain(v);
 			return;
 		}
 
 		if (!wasad) {
 			wasad = true;
+			/* The element now plays the ad, so only the ad-free memory
+			 * says whether the main video was playing. A resume still
+			 * owed from a flickering marker in the same pod carries
+			 * over instead of being re-decided on ad playback. */
+			/* A pause seen ad-free and newer than the last playing
+			 * observation is the user, not an ad artefact. With
+			 * neither ever seen, this is a pre-roll on a fresh
+			 * load: the main video was never given a chance to
+			 * play, so assume the autoplay the page intends. */
+			adcount++;
+			if (resuming() || (adcount === 1 && !seenuser))
+				wasplaying = true;
+			else if (lastpaused && lastpaused > lastplaying &&
+			         Date.now() - lastpaused < 2000)
+				wasplaying = false;
+			else if (Date.now() - lastplaying < 2000 ||
+			         (!lastplaying && !lastpaused))
+				wasplaying = true;
+			else
+				wasplaying = false;
+			resumeuntil = 0;
+			resumev = null;
+			userduringad = false;
 			report('adstart', v ? {
 				mark: mark,
 				dur: +(v.duration || 0).toFixed(1),
-				t: +v.currentTime.toFixed(1)
-			} : { mark: mark });
+				t: +v.currentTime.toFixed(1),
+				playing: wasplaying
+			} : { mark: mark, playing: wasplaying });
 		}
 
 		if (v) {
@@ -463,6 +466,21 @@
 				v.__ytadmuted = v.muted;
 			}
 			v.muted = true;
+			var adnow = Date.now();
+			if (v.paused && adnow - lastadplay > 250) {
+				lastadplay = adnow;
+				try {
+					var ap = v.play();
+					if (ap && typeof ap.catch === 'function')
+						ap.catch(function (e) {
+							report('play', 'adplay-reject:' + ((e && e.name) || 'unknown'));
+						});
+					stats.play++;
+					report('play', 'adplay');
+				} catch (e) {
+					report('play', 'adplay-error:' + ((e && e.name) || 'unknown'));
+				}
+			}
 
 			if (v.duration && isFinite(v.duration)) {
 				var end = v.duration - 0.15;
@@ -510,7 +528,7 @@
 		frame++;
 		/* Every frame while an ad is up, roughly 4x a second otherwise. */
 		if (anyshown(ADMARK) || (frame & 15) === 0)
-			try { playskip(); sweepresources(); } catch (e) {}
+			try { playskip(); } catch (e) {}
 		requestAnimationFrame(loop);
 	}
 
@@ -549,7 +567,6 @@
 	}
 	adtest();
 
-	setInterval(function () { killads(document); }, 1000);
 
 	report('ready', { host: HOST, yt: ONYTHOST });
 })();
