@@ -226,7 +226,6 @@
 	}
 
 	var wasad = false;
-	var lastadplay = 0;
 
 	/* Resume after an ad, without any key: 'k' toggles, so sent to a video
 	 * that has already started again it pauses it, and YouTube's own state
@@ -251,6 +250,7 @@
 	var userduringad = false;
 	var seenuser = false;
 	var adcount = 0;
+	var resumeafter = 0;
 
 	function resuming() {
 		return !!(resumeuntil && Date.now() < resumeuntil);
@@ -336,6 +336,10 @@
 			report('play', 'resume-cancel-user');
 			return;
 		}
+		/* Grace for YouTube to resume on its own after a paused
+		 * arrival; do not fight it with play() yet. */
+		if (now < resumeafter)
+			return;
 		if (!isFinite(v.duration) || v.duration <= 0 ||
 		    (v.readyState !== undefined && v.readyState < 1))
 			return;
@@ -399,6 +403,7 @@
 				} : null);
 				if (resume) {
 					resumeuntil = Date.now() + 8000;
+					resumeafter = Date.now() + 1000;
 					resumev = v;
 					resumect = -1;
 					lastct = 0;
@@ -407,6 +412,7 @@
 				} else {
 					resumeuntil = 0;
 					resumev = null;
+					resumeafter = 0;
 				}
 				wasplaying = false;
 				userduringad = false;
@@ -457,6 +463,14 @@
 				t: +v.currentTime.toFixed(1),
 				playing: wasplaying
 			} : { mark: mark, playing: wasplaying });
+		/* Pause on arrival, as if the user had paused
+		 * (and seeked) before the ad: the seek-while-paused
+		 * case resumed by itself, with nothing fighting it.
+		 * The pause event is ignored above while an ad
+		 * marker is shown. */
+		if (v && !v.paused) {
+			try { v.pause(); report('play', 'adpause'); } catch (e) {}
+		}
 		}
 
 		if (v) {
@@ -466,21 +480,8 @@
 				v.__ytadmuted = v.muted;
 			}
 			v.muted = true;
-			var adnow = Date.now();
-			if (v.paused && adnow - lastadplay > 250) {
-				lastadplay = adnow;
-				try {
-					var ap = v.play();
-					if (ap && typeof ap.catch === 'function')
-						ap.catch(function (e) {
-							report('play', 'adplay-reject:' + ((e && e.name) || 'unknown'));
-						});
-					stats.play++;
-					report('play', 'adplay');
-				} catch (e) {
-					report('play', 'adplay-error:' + ((e && e.name) || 'unknown'));
-				}
-			}
+			/* Ad stays paused from adstart: no adplay. Skip,
+			 * jump-to-end and rate all work while paused. */
 
 			if (v.duration && isFinite(v.duration)) {
 				var end = v.duration - 0.15;
