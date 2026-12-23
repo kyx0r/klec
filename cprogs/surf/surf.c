@@ -215,6 +215,8 @@ static void registeruserscripts(WebKitUserContentManager *cm);
 
 static void consolemessage(WebKitUserContentManager *cm,
                            WebKitJavascriptResult *js_result, gpointer data);
+static void clickmessage(WebKitUserContentManager *cm,
+                         WebKitJavascriptResult *js_result, gpointer data);
 static void updatewinid(Client *c);
 static void handleplumb(Client *c, const char *uri);
 static void newwindow(Client *c, const Arg *a, int noembed);
@@ -1040,6 +1042,94 @@ consolemessage(WebKitUserContentManager *cm, WebKitJavascriptResult *js_result,
 	}
 }
 
+/* ytadblock.js asks for a real click at "x y href" (CSS pixels), as YouTube
+ * ignores clicks made by scripts. Any page can post here, so only serve views
+ * showing YouTube: elsewhere this would let a page forge user clicks. */
+static void
+clickmessage(WebKitUserContentManager *cm, WebKitJavascriptResult *js_result,
+             gpointer data)
+{
+	Client *c, *t = NULL;
+	GtkWidget *w;
+	GdkWindow *win;
+	GdkDevice *dev;
+	GdkEvent *e;
+	GUri *u;
+	JSCValue *value;
+	const char *host, *uri;
+	gchar *msg, *p, *q;
+	double x, y, zoom;
+	int i, n = 0, ox, oy, yt;
+
+	(void)data;
+
+	value = webkit_javascript_result_get_js_value(js_result);
+	if (!value || !(msg = jsc_value_to_string(value)))
+		return;
+	x = g_ascii_strtod(msg, &p);
+	y = g_ascii_strtod(p, &q);
+	if (p == msg || q == p || *q != ' ')
+		goto out;
+	q++;
+
+	/* Popups share the content manager, so find the view by its URI, and
+	 * do not guess when two show the same one. */
+	for (c = clients; c; c = c->next) {
+		uri = webkit_web_view_get_uri(c->view);
+		if (webkit_web_view_get_user_content_manager(c->view) == cm &&
+		    uri && !strcmp(uri, q)) {
+			t = c;
+			n++;
+		}
+	}
+	if (n != 1)
+		goto out;
+
+	if (!(u = g_uri_parse(q, G_URI_FLAGS_NONE, NULL)))
+		goto out;
+	host = g_uri_get_host(u);
+	yt = !strcmp(g_uri_get_scheme(u), "https") && host &&
+	     (!strcmp(host, "youtube.com") ||
+	      g_str_has_suffix(host, ".youtube.com"));
+	g_uri_unref(u);
+	if (!yt)
+		goto out;
+
+	w = GTK_WIDGET(t->view);
+	if (!(win = gtk_widget_get_window(w)))
+		goto out;
+	zoom = webkit_web_view_get_zoom_level(t->view);
+	x *= zoom;
+	y *= zoom;
+	if (!(x >= 0 && y >= 0 && x < gtk_widget_get_allocated_width(w) &&
+	      y < gtk_widget_get_allocated_height(w)))
+		goto out;
+	gdk_window_get_origin(win, &ox, &oy);
+	dev = gdk_seat_get_pointer(gdk_display_get_default_seat(
+	                           gtk_widget_get_display(w)));
+
+	/* Not a click of the user's: keep it away from the buttons[] table. */
+	g_signal_handlers_block_by_func(w, G_CALLBACK(buttonreleased), t);
+	for (i = 0; i < 2; i++) {
+		e = gdk_event_new(i ? GDK_BUTTON_RELEASE : GDK_BUTTON_PRESS);
+		e->button.window = g_object_ref(win);
+		e->button.send_event = TRUE;
+		e->button.time = g_get_monotonic_time() / 1000;
+		e->button.x = x;
+		e->button.y = y;
+		e->button.x_root = ox + x;
+		e->button.y_root = oy + y;
+		e->button.button = 1;
+		e->button.state = i ? GDK_BUTTON1_MASK : 0;
+		gdk_event_set_device(e, dev);
+		gtk_widget_event(w, e);
+		gdk_event_free(e);
+	}
+	g_signal_handlers_unblock_by_func(w, G_CALLBACK(buttonreleased), t);
+out:
+	g_free(msg);
+}
+
 void
 registeruserscripts(WebKitUserContentManager *cm)
 {
@@ -1047,6 +1137,8 @@ registeruserscripts(WebKitUserContentManager *cm)
 	struct dirent *ent;
 	webkit_user_content_manager_register_script_message_handler(cm, "ytad");
 	g_signal_connect(cm, "script-message-received::ytad", G_CALLBACK(consolemessage), NULL);
+	webkit_user_content_manager_register_script_message_handler(cm, "ytadclick");
+	g_signal_connect(cm, "script-message-received::ytadclick", G_CALLBACK(clickmessage), NULL);
 
 	if (!(dir = opendir(userscriptdir))) {
 		fprintf(stderr, "Could not open userscript dir: %s\n",
