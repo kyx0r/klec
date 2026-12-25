@@ -642,6 +642,7 @@ ii() { [ "$1" ] && if ! grep -q -e "$1" "$HOME/links"; then fd "$1" 'vi -a $p' >
 x() { EXINIT="${EXINIT}:fd" vi -a "$@"; }
 ix() { EXINIT='' vi "$@"; }
 ic() { eval "var=$'$1'"; shift; EXINIT="$var" vi "$@"; }
+a() { EXINIT="${EXINIT}:a" vi -e "$@"; }
 
 funiq() {
 	full_name=$(fullpath "$1")
